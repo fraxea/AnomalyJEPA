@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anomalyjepa"
+version = "0.1.0"
+description = "Foreground-aware JEPA adaptation and anomaly detection for medical images and volumes"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["torch", "numpy", "Pillow", "scipy", "tqdm"]
+
+[project.optional-dependencies]
+vjepa = ["gdown", "timm", "einops"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
