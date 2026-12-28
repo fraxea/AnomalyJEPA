@@ -2,7 +2,7 @@
 
 from anomalyjepa.artifacts import write_csv
 from anomalyjepa.artifacts import write_json
-from anomalyjepa.config import VERSION
+from anomalyjepa.config import VERSION, resolve_windows_per_step
 from anomalyjepa.data.batching import batch_indices, compatible_batches, image_batches, masked_forward, padded_indices
 from anomalyjepa.data.windows import frame_count, independent_item, tubelet_layout, window_geometry
 from anomalyjepa.data.windows import window_counts
@@ -178,6 +178,7 @@ def train_vjepa(online, volumes, config, device, run_dir):
     history, steps = [], []
     independent = all(independent_item(volume, config) for volume in volumes)
     batch_size = config["batch_size"]
+    windows_per_step = resolve_windows_per_step(config)
     total_updates = 0
     for epoch in range(config["ssl_epochs"]):
         epoch_volumes = _training_volumes(volumes, config, epoch + 1)
@@ -187,16 +188,14 @@ def train_vjepa(online, volumes, config, device, run_dir):
             raise RuntimeError("No feasible foreground views; inspect mask audit and foreground settings")
         sums = np.zeros(3)
         successful, skipped = 0, 0
-        if independent:
-            batches = list(image_batches(views, config))
-        else:
-            batches = list(compatible_batches(views, batch_size, _mask_signature))
-        log = RunProgress(f"SSL epoch {epoch+1}/{config['ssl_epochs']} steps", len(batches), device,
+        starts = range(0, len(views), windows_per_step)
+        log = RunProgress(f"SSL epoch {epoch+1}/{config['ssl_epochs']} steps", len(starts), device,
                           enabled=config.get("resource_logging", False))
         log.report(0)
-        iterator = tqdm(batches, desc=f"{config.get('branch', 'video').capitalize()} JEPA {epoch+1}/{config['ssl_epochs']}", disable=not config["progress"])
-        for step, batch in enumerate(iterator, 1):
-            elapsed_epochs = epoch + step / len(batches)
+        iterator = tqdm(starts, desc=f"{config.get('branch', 'video').capitalize()} JEPA {epoch+1}/{config['ssl_epochs']}", disable=not config["progress"])
+        for step, first in enumerate(iterator, 1):
+            batch = views[first:first + windows_per_step]
+            elapsed_epochs = epoch + step / len(starts)
             progress = elapsed_epochs / config["ssl_epochs"]
             warmup = min(1.0, elapsed_epochs / config["warmup_epochs"]) if config["warmup_epochs"] else 1.0
             lr_scale = warmup * (config["final_lr_fraction"] + (1 - config["final_lr_fraction"]) *
@@ -208,10 +207,16 @@ def train_vjepa(online, volumes, config, device, run_dir):
             context_weight = config["context_loss_weight"] * (
                 min(1.0, elapsed_epochs / context_warmup) if context_warmup else 1.0)
             optimizer.zero_grad(set_to_none=True)
-            values = forward_views(online, ema, predictor, epoch_volumes, batch, config, device, precision, context_weight)
-            if not all(torch.isfinite(v).item() for v in values):
-                raise FloatingPointError("Nonfinite JEPA loss")
-            scaler.scale(values[0]).backward()
+            batches = (image_batches(batch, config) if independent
+                       else compatible_batches(batch, batch_size, _mask_signature))
+            batch_values = np.zeros(3)
+            for mini_batch in batches:
+                values = forward_views(online, ema, predictor, epoch_volumes, mini_batch,
+                                       config, device, precision, context_weight)
+                if not all(torch.isfinite(v).item() for v in values):
+                    raise FloatingPointError("Nonfinite JEPA loss")
+                scaler.scale(values[0] * (len(mini_batch) / len(batch))).backward()
+                batch_values += np.asarray([float(value.detach()) for value in values]) * len(mini_batch)
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(parameters, config["gradient_clip_norm"])
             if not torch.isfinite(grad_norm) and precision != "float16":
@@ -226,11 +231,10 @@ def train_vjepa(online, volumes, config, device, run_dir):
                 total_updates += 1
             else:
                 skipped += 1
-            batch_values = [float(value.detach()) for value in values]
-            sums += np.asarray(batch_values) * len(batch)
+            sums += batch_values
             row = dict(epoch=epoch+1, step=step, windows=len(batch), applied=applied,
-                       total_loss=batch_values[0], target_loss=batch_values[1],
-                       context_loss=batch_values[2], context_weight=context_weight,
+                       total_loss=float(batch_values[0] / len(batch)), target_loss=float(batch_values[1] / len(batch)),
+                       context_loss=float(batch_values[2] / len(batch)), context_weight=context_weight,
                        encoder_lr=optimizer.param_groups[0]["lr"], ema_momentum=momentum,
                        gradient_norm=float(grad_norm) if torch.isfinite(grad_norm) else None)
             steps.append(row)
@@ -250,7 +254,7 @@ def train_vjepa(online, volumes, config, device, run_dir):
     final_checkpoint = run_dir / "final.pt"
     save_checkpoint(final_checkpoint, online, ema, predictor, config)
     summary = dict(precision=precision, epochs=config["ssl_epochs"], successful_updates=total_updates,
-                   batch_size=batch_size,
+                   batch_size=batch_size, windows_per_step=windows_per_step,
                    training_volumes=len(volumes), holdout_volumes=0, selection="final checkpoint",
                    full_encoder_training=True, supervised_stages=predictor.stages,
                    encoder_trainable_parameters=sum(p.numel() for p in online.parameters() if p.requires_grad),

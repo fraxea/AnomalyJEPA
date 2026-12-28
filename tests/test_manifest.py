@@ -41,9 +41,9 @@ class ManifestTests(unittest.TestCase):
                 run, metrics = api.main(config, TinyEncoder(config))
             with (run / 'training_steps.csv').open() as stream:
                 steps = list(csv.DictReader(stream))
-            self.assertTrue(steps)
-            self.assertTrue(all(int(step['windows']) == 1 for step in steps))
+            self.assertEqual([int(step['windows']) for step in steps], [2, 2])
             summary = json.loads((run / 'training_summary.json').read_text())
+            self.assertEqual(summary['windows_per_step'], 128)
             self.assertEqual(summary['successful_updates'], len(steps))
             for result in metrics.values():
                 self.assertIsNone(result['test']['pixel_auc'])

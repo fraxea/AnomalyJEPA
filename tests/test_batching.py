@@ -85,12 +85,21 @@ class BatchingTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
-    def test_batch_size_validation(self):
+    def test_batch_size_and_windows_per_step_validation(self):
         self.assertEqual(load_config()['batch_size'], 1)
         self.assertEqual(load_config(overrides=dict(batch_size=4))['batch_size'], 4)
-        for value in (0, -1, True, 1.5, '4'):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'batch_size'):
-                load_config(overrides=dict(batch_size=value))
+        for key in ('batch_size', 'windows_per_step'):
+            for value in (0, -1, True, 1.5, '4'):
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    load_config(overrides={key: value})
+
+    def test_video_windows_per_step_uses_slice_cap(self):
+        for slice_cap, expected in ((None, 8), (64, 8), (16, 32), (30, 17), (1024, 1)):
+            with self.subTest(slice_cap=slice_cap):
+                config = load_config(overrides=dict(max_train_slices_per_volume=slice_cap))
+                self.assertEqual(config['windows_per_step'], expected)
+        config = load_config(overrides=dict(max_train_slices_per_volume=16, windows_per_step=4))
+        self.assertEqual(config['windows_per_step'], 4)
 
     def test_small_context_block_sizing_excludes_trailing_padding(self):
         config = load_config(overrides=dict(backbone='vjepa21_vitb16', image_size=240,
@@ -234,20 +243,24 @@ class BatchingTests(unittest.TestCase):
         torch.testing.assert_close(features.grad[:, 2], torch.zeros_like(features.grad[:, 2]))
         self.assertIsNotNone(predictor.mask_token.grad)
 
-    def test_training_updates_once_per_batch_including_the_partial_batch(self):
+    def test_training_accumulates_batches_and_updates_for_partial_steps(self):
         with tempfile.TemporaryDirectory() as temp:
             config = fixture(Path(temp))
             config['batch_size'] = 2
-            encoder = BatchEncoder(config)
-            with contextlib.redirect_stdout(io.StringIO()):
-                run, _ = main(config, encoder)
-            self.assertTrue(any(n == 2 for n, _ in encoder.batches))
-            summary = json.loads((run / 'training_summary.json').read_text())
-            self.assertEqual(summary['successful_updates'], 2)
-            with (run / 'training_steps.csv').open() as stream:
-                steps = list(csv.DictReader(stream))
-            self.assertEqual([int(step['windows']) for step in steps], [2, 1])
-            self.assertEqual(json.loads((run / 'training_history.json').read_text())[0]['windows'], 3)
+            for windows_per_step, expected_steps in ((None, [2, 1]), (3, [3])):
+                with self.subTest(windows_per_step=windows_per_step):
+                    config['windows_per_step'] = windows_per_step
+                    encoder = BatchEncoder(config)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        run, _ = main(config, encoder)
+                    self.assertEqual([n for n, _ in encoder.batches[:2]], [2, 1])
+                    summary = json.loads((run / 'training_summary.json').read_text())
+                    self.assertEqual(summary['windows_per_step'], expected_steps[0])
+                    self.assertEqual(summary['successful_updates'], len(expected_steps))
+                    with (run / 'training_steps.csv').open() as stream:
+                        steps = list(csv.DictReader(stream))
+                    self.assertEqual([int(step['windows']) for step in steps], expected_steps)
+                    self.assertEqual(json.loads((run / 'training_history.json').read_text())[0]['windows'], 3)
 
     def test_batched_memory_and_query_maps_match_with_partial_batches(self):
         with tempfile.TemporaryDirectory() as temp:

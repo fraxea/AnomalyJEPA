@@ -15,7 +15,7 @@ scores anomalies by nearest-neighbor retrieval from a normal memory bank.
    Set `BRANCH` to `"image"` or `"video"` to override it.
 
 | Dataset | Default branch | Pixel metrics |
-|---|---|---|
+| --- | --- | --- |
 | LiverCT | Video | Yes |
 | BrainMRI | Video | Yes |
 | RESC | Image | Yes |
@@ -31,7 +31,7 @@ scores anomalies by nearest-neighbor retrieval from a normal memory bank.
 - Set `OVERRIDES["inference_only"] = True` to evaluate the frozen pretrained
   encoder. The default trains and evaluates the final online encoder.
 - Set `OVERRIDES["batch_size"]` to adjust the default of 64 images or one video
-  window. Inference uses encoder stages `[9, 12]` by default.
+  window per forward pass. Inference uses encoder stages `[9, 12]` by default.
 
 ## Results
 
