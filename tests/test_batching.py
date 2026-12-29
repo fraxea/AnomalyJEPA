@@ -19,7 +19,7 @@ import torch
 from torch import nn
 
 from anomalyjepa.artifacts import state_digest
-from anomalyjepa.config import CONFIG, geometry, load_config
+from anomalyjepa.config import CONFIG, geometry, load_config, windows_per_optimizer_step
 from anomalyjepa.data.batching import compatible_batches
 from anomalyjepa.data.manifest import collect_records
 from anomalyjepa.data.preprocessing import cache_volumes
@@ -85,21 +85,22 @@ class BatchingTests(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
 
-    def test_batch_size_and_windows_per_step_validation(self):
+    def test_batch_size_and_slices_per_step_validation(self):
         self.assertEqual(load_config()['batch_size'], 1)
         self.assertEqual(load_config(overrides=dict(batch_size=4))['batch_size'], 4)
-        for key in ('batch_size', 'windows_per_step'):
-            for value in (0, -1, True, 1.5, '4'):
-                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
-                    load_config(overrides={key: value})
+        for value in (0, -1, True, 1.5, '4'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'batch_size'):
+                load_config(overrides=dict(batch_size=value))
+        for value in (None, 256, 512.0, '512'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'slices_per_step'):
+                load_config(overrides=dict(slices_per_step=value))
+        self.assertEqual(load_config(overrides=dict(slices_per_step=512))['slices_per_step'], 512)
 
     def test_video_windows_per_step_uses_slice_cap(self):
         for slice_cap, expected in ((None, 8), (64, 8), (16, 32), (30, 17), (1024, 1)):
             with self.subTest(slice_cap=slice_cap):
                 config = load_config(overrides=dict(max_train_slices_per_volume=slice_cap))
-                self.assertEqual(config['windows_per_step'], expected)
-        config = load_config(overrides=dict(max_train_slices_per_volume=16, windows_per_step=4))
-        self.assertEqual(config['windows_per_step'], 4)
+                self.assertEqual(windows_per_optimizer_step(config), expected)
 
     def test_small_context_block_sizing_excludes_trailing_padding(self):
         config = load_config(overrides=dict(backbone='vjepa21_vitb16', image_size=240,
@@ -244,23 +245,26 @@ class BatchingTests(unittest.TestCase):
         self.assertIsNotNone(predictor.mask_token.grad)
 
     def test_training_accumulates_batches_and_updates_for_partial_steps(self):
+        def plan_with_partial_step(volumes, config, epoch):
+            views, audit = window_plan(volumes, config, epoch)
+            if epoch > 0:
+                views = [views[index % len(views)] for index in range(513)]
+            return views, audit
+
         with tempfile.TemporaryDirectory() as temp:
             config = fixture(Path(temp))
-            config['batch_size'] = 2
-            for windows_per_step, expected_steps in ((None, [2, 1]), (3, [3])):
-                with self.subTest(windows_per_step=windows_per_step):
-                    config['windows_per_step'] = windows_per_step
-                    encoder = BatchEncoder(config)
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        run, _ = main(config, encoder)
-                    self.assertEqual([n for n, _ in encoder.batches[:2]], [2, 1])
-                    summary = json.loads((run / 'training_summary.json').read_text())
-                    self.assertEqual(summary['windows_per_step'], expected_steps[0])
-                    self.assertEqual(summary['successful_updates'], len(expected_steps))
-                    with (run / 'training_steps.csv').open() as stream:
-                        steps = list(csv.DictReader(stream))
-                    self.assertEqual([int(step['windows']) for step in steps], expected_steps)
-                    self.assertEqual(json.loads((run / 'training_history.json').read_text())[0]['windows'], 3)
+            encoder = BatchEncoder(config)
+            with (contextlib.redirect_stdout(io.StringIO()),
+                  patch('anomalyjepa.training.trainer.window_plan', side_effect=plan_with_partial_step)):
+                run, _ = main(config, encoder)
+            self.assertEqual([n for n, _ in encoder.batches[:9]], [64] * 8 + [1])
+            summary = json.loads((run / 'training_summary.json').read_text())
+            self.assertEqual(summary['slices_per_step'], 512)
+            self.assertEqual(summary['successful_updates'], 2)
+            with (run / 'training_steps.csv').open() as stream:
+                steps = list(csv.DictReader(stream))
+            self.assertEqual([int(step['windows']) for step in steps], [512, 1])
+            self.assertEqual(json.loads((run / 'training_history.json').read_text())[0]['windows'], 513)
 
     def test_batched_memory_and_query_maps_match_with_partial_batches(self):
         with tempfile.TemporaryDirectory() as temp:

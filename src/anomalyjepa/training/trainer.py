@@ -2,7 +2,7 @@
 
 from anomalyjepa.artifacts import write_csv
 from anomalyjepa.artifacts import write_json
-from anomalyjepa.config import VERSION, resolve_windows_per_step
+from anomalyjepa.config import SLICES_PER_STEP, VERSION, windows_per_optimizer_step
 from anomalyjepa.data.batching import batch_indices, compatible_batches, image_batches, masked_forward, padded_indices
 from anomalyjepa.data.windows import frame_count, independent_item, tubelet_layout, window_geometry
 from anomalyjepa.data.windows import window_counts
@@ -178,7 +178,7 @@ def train_vjepa(online, volumes, config, device, run_dir):
     history, steps = [], []
     independent = all(independent_item(volume, config) for volume in volumes)
     batch_size = config["batch_size"]
-    windows_per_step = resolve_windows_per_step(config)
+    windows_per_step = windows_per_optimizer_step(config)
     total_updates = 0
     for epoch in range(config["ssl_epochs"]):
         epoch_volumes = _training_volumes(volumes, config, epoch + 1)
@@ -254,7 +254,7 @@ def train_vjepa(online, volumes, config, device, run_dir):
     final_checkpoint = run_dir / "final.pt"
     save_checkpoint(final_checkpoint, online, ema, predictor, config)
     summary = dict(precision=precision, epochs=config["ssl_epochs"], successful_updates=total_updates,
-                   batch_size=batch_size, windows_per_step=windows_per_step,
+                   batch_size=batch_size, slices_per_step=SLICES_PER_STEP,
                    training_volumes=len(volumes), holdout_volumes=0, selection="final checkpoint",
                    full_encoder_training=True, supervised_stages=predictor.stages,
                    encoder_trainable_parameters=sum(p.numel() for p in online.parameters() if p.requires_grad),

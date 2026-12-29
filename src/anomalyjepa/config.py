@@ -10,6 +10,7 @@ def default_branch(dataset):
 BACKBONE = "vjepa21_vitb16"
 PROFILE = dict(shape=(64, 384, 384), patch=(2, 16, 16), depth=12, width=768,
                filename="vjepa2_1_vitb_dist_vitG_384.pt")
+SLICES_PER_STEP = 512
 
 
 CONFIG = {
@@ -52,7 +53,7 @@ CONFIG = {
     "inference_only": False,  # Frozen pretrained encoder -> normal memory -> retrieval.
     "ssl_epochs": 50,
     "batch_size": 1,           # Maximum images/windows per encoder forward pass.
-    "windows_per_step": None,  # Auto: batch_size for images, a 512-slice budget for video.
+    "slices_per_step": SLICES_PER_STEP,  # Fixed slice budget per optimizer update.
     "precision": "auto",       # CUDA bf16 if supported, otherwise scaled fp16; CPU fp32.
     "gradient_checkpointing": True,
     "encoder_learning_rate": 1e-5,
@@ -120,14 +121,11 @@ def inference_geometry(config):
     return (depth, *shape[1:]), patch, (depth // patch[0], *grid[1:]), stride
 
 
-def resolve_windows_per_step(config):
-    windows = config.get("windows_per_step")
-    if windows is not None:
-        return windows
+def windows_per_optimizer_step(config):
     if config.get("branch", "video") == "image":
-        return config["batch_size"]
+        return SLICES_PER_STEP
     slice_cap = config.get("max_train_slices_per_volume") or PROFILE["shape"][0]
-    return max(1, 512 // slice_cap)
+    return max(1, SLICES_PER_STEP // slice_cap)
 
 
 def validate_config(c):
@@ -175,9 +173,9 @@ def validate_config(c):
                 "predictor_heads", "eval_size", "nn_query_chunk_size", "nn_memory_chunk_size"):
         if type(c[key]) is not int or c[key] < 1:
             raise ValueError(key + " must be a positive integer")
-    windows = c.get("windows_per_step")
-    if windows is not None and (type(windows) is not int or windows < 1):
-        raise ValueError("windows_per_step must be a positive integer or None")
+    slices = c.get("slices_per_step", SLICES_PER_STEP)
+    if type(slices) is not int or slices != SLICES_PER_STEP:
+        raise ValueError(f"slices_per_step must be {SLICES_PER_STEP}")
     if c["image_memory_device"] not in ("auto", "cpu", "cuda"):
         raise ValueError("image_memory_device must be auto, cpu or cuda")
     stages = c.get("inference_stages", CONFIG["inference_stages"])
@@ -227,10 +225,12 @@ def load_config(paths=(), overrides=None):
     for value in [*(json.loads(Path(p).read_text()) for p in paths), overrides or {}]:
         if not isinstance(value, dict):
             raise ValueError("Configuration must be a JSON object")
-        unknown = set(value) - CONFIG.keys()
+        unknown = set(value) - CONFIG.keys() - {"windows_per_step"}
         if unknown:
             raise ValueError("Unknown/removed settings: " + str(sorted(unknown)))
         supplied.update(value)
+    # Older saved configurations can still be loaded with the fixed slice budget.
+    supplied.pop("windows_per_step", None)
     if supplied.get("dataset_name") in OCT_DATASETS:
         config["foreground_policy"] = "oct_retina"
     config.update(supplied)
@@ -239,7 +239,6 @@ def load_config(paths=(), overrides=None):
     if supplied.get("batch_size") is None:
         config["batch_size"] = 64 if config["branch"] == "image" else 1
     validate_config(config)
-    config["windows_per_step"] = resolve_windows_per_step(config)
     if config["branch"] == "image":
         if config["image_size"] is None:
             config["image_size"] = 240

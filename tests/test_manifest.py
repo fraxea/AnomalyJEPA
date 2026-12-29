@@ -43,7 +43,7 @@ class ManifestTests(unittest.TestCase):
                 steps = list(csv.DictReader(stream))
             self.assertEqual([int(step['windows']) for step in steps], [2, 2])
             summary = json.loads((run / 'training_summary.json').read_text())
-            self.assertEqual(summary['windows_per_step'], 128)
+            self.assertEqual(summary['slices_per_step'], 512)
             self.assertEqual(summary['successful_updates'], len(steps))
             for result in metrics.values():
                 self.assertIsNone(result['test']['pixel_auc'])
